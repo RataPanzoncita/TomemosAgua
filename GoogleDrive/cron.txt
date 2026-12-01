@@ -1,0 +1,2 @@
+0 20 * * * /bin/bash "$HOME/TomemosAgua/respaldo.sh" >> "$HOME/TomemosAgua/respaldo.log" 2>&1
+

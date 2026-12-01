@@ -1,0 +1,15 @@
+[Unit]
+Description=Tomemos Agua 2.0 - Receptor MQTT
+Wants=network-online.target
+After=network-online.target mosquitto.service mariadb.service
+
+[Service]
+Type=simple
+User=lily
+WorkingDirectory=/home/lily/TomemosAgua
+ExecStart=/home/lily/TomemosAgua/.venv/bin/python -u /home/lily/TomemosAgua/receptor_mqtt.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
