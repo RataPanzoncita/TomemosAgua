@@ -1,125 +1,199 @@
+
 #include <WiFi.h>
 #include <PubSubClient.h>
-#include <time.h>
+#include "HX711.h"
 #include "credenciales.h"
+#include <time.h>
 
-const char* mqtt_server = "192.168.0.107";
-const int mqtt_port = 1883;
-const char* mqtt_topic = "TomemosAgua/mediciones";
+#define DOUT 19
+#define SCK 18
 
+HX711 balanza;
 WiFiClient espClient;
-PubSubClient client(espClient);
+PubSubClient mqtt(espClient);
 
-const int capacidad_ml = 1000;
-const int botella_vacia_g = 150;
-const int meta_ml = 1900;
-const int limite_diario_ml = 2000;
+const char* broker = "192.168.0.107";
+const int puertoMQTT = 1883;
+const char* topico = "TomemosAgua/mediciones";
+const char* dispositivo = "TomemosAgua01";
 
-int agua_ml = 1000;
-int consumido_diario_ml = 0;
+const float FACTOR_CALIBRACION = 262.49;
+const float PESO_BOTELLA_VACIA = 50.0;
+const float CAPACIDAD_BOTELLA = 1000.0;
+const float META_DIARIA = 1900.0;
 
-int dia_actual = -1;
-int ultimo_intervalo = -1;
-int intervalos_sin_beber = 0;
+const unsigned long INTERVALO = 180000UL;
+
+unsigned long ultimaPublicacion = 0;
+unsigned long ultimoIntentoWiFi = 0;
+unsigned long ultimoIntentoMQTT = 0;
+
+bool primeraPublicacion = true;
+bool horaConfigurada = false;
+bool primeraMedicion = true;
+
+float aguaAnterior = 0;
+float consumidoHoy = 0;
+
+int diaAnterior = -1;
 
 void conectarWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, wifi_password);
-
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Conectando a WiFi...");
-    delay(1000);
-  }
-
-  Serial.println("WiFi conectado");
-  Serial.print("IP ESP32: ");
-  Serial.println(WiFi.localIP());
-}
-
-void conectarMQTT() {
-  while (!client.connected()) {
-    Serial.println("Conectando a Mosquitto...");
-
-    if (client.connect(
-          "TomemosAgua01",
-          mqtt_user,
-          mqtt_password
-        )) {
-      Serial.println("MQTT conectado");
-    } else {
-      Serial.print("Error MQTT: ");
-      Serial.println(client.state());
-      delay(3000);
-    }
-  }
-}
-
-void simularConsumo() {
-  if (consumido_diario_ml >= limite_diario_ml) {
+  if (WiFi.status() == WL_CONNECTED) {
     return;
   }
 
-  int probabilidad = random(0, 100);
+  if (millis() - ultimoIntentoWiFi < 10000 &&
+      ultimoIntentoWiFi != 0) {
+    return;
+  }
 
-  if (probabilidad < 65) {
-    int bebida_ml = random(70, 181);
+  ultimoIntentoWiFi = millis();
 
-    int disponible_diario =
-        limite_diario_ml - consumido_diario_ml;
+  Serial.println("Conectando WiFi...");
+  WiFi.begin(ssid, wifi_password);
+}
 
-    if (bebida_ml > disponible_diario) {
-      bebida_ml = disponible_diario;
-    }
+void conectarMQTT() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
 
-    if (bebida_ml > agua_ml) {
-      agua_ml = capacidad_ml;
-      Serial.println("Botella rellenada");
-    }
+  if (mqtt.connected()) {
+    return;
+  }
 
-    agua_ml -= bebida_ml;
-    consumido_diario_ml += bebida_ml;
+  if (millis() - ultimoIntentoMQTT < 5000 &&
+      ultimoIntentoMQTT != 0) {
+    return;
+  }
 
-    intervalos_sin_beber = 0;
+  ultimoIntentoMQTT = millis();
 
-    Serial.print("Persona bebio: ");
-    Serial.print(bebida_ml);
-    Serial.println(" ml");
+  Serial.println("Conectando a Mosquitto...");
 
+  if (mqtt.connect(dispositivo, mqtt_user, mqtt_password)) {
+    Serial.println("MQTT conectado");
   } else {
-    intervalos_sin_beber++;
-    Serial.println("Sin consumo de agua");
+    Serial.print("Error MQTT: ");
+    Serial.println(mqtt.state());
   }
 }
 
-void enviarMedicion() {
-  int peso_g = botella_vacia_g + agua_ml;
+float medirPeso() {
+  if (!balanza.wait_ready_timeout(2000)) {
+    return -1;
+  }
 
-  bool alerta = intervalos_sin_beber >= 4;
+  float peso = balanza.get_units(10);
 
-  char mensaje[250];
+  if (!isfinite(peso)) {
+    return -1;
+  }
 
-  snprintf(
+  if (peso < 0) {
+    peso = 0;
+  }
+
+  return peso;
+}
+
+void actualizarConsumo(float aguaActual) {
+  struct tm fecha;
+
+  if (getLocalTime(&fecha, 100)) {
+    int diaActual = fecha.tm_year * 1000 + fecha.tm_yday;
+
+    if (diaAnterior != diaActual) {
+      consumidoHoy = 0;
+      primeraMedicion = true;
+      diaAnterior = diaActual;
+    }
+  }
+
+  if (primeraMedicion) {
+    aguaAnterior = aguaActual;
+    primeraMedicion = false;
+    return;
+  }
+
+  float diferencia = aguaAnterior - aguaActual;
+
+  if (diferencia >= 10.0) {
+    consumidoHoy += diferencia;
+  }
+
+  aguaAnterior = aguaActual;
+}
+
+void publicarMedicion() {
+  float peso = medirPeso();
+
+  if (peso < 0) {
+    Serial.println("Error: no se pudo leer HX711");
+    return;
+  }
+
+  float agua = peso - PESO_BOTELLA_VACIA;
+
+  if (agua < 0) {
+    agua = 0;
+  }
+
+  if (agua > CAPACIDAD_BOTELLA) {
+    agua = CAPACIDAD_BOTELLA;
+  }
+
+  actualizarConsumo(agua);
+
+  bool alerta = agua < 200.0;
+
+  char mensaje[300];
+
+  int longitud = snprintf(
     mensaje,
     sizeof(mensaje),
-    "{\"dispositivo\":\"TomemosAgua01\","
-    "\"peso_g\":%d,"
-    "\"agua_ml\":%d,"
-    "\"consumido_ml\":%d,"
-    "\"meta_ml\":%d,"
+    "{\"dispositivo\":\"%s\","
+    "\"peso_g\":%.2f,"
+    "\"agua_ml\":%.2f,"
+    "\"consumido_ml\":%.2f,"
+    "\"meta_ml\":%.2f,"
     "\"alerta\":%s,"
-    "\"bateria_pct\":90}",
-    peso_g,
-    agua_ml,
-    consumido_diario_ml,
-    meta_ml,
+    "\"bateria_pct\":null}",
+    dispositivo,
+    peso,
+    agua,
+    consumidoHoy,
+    META_DIARIA,
     alerta ? "true" : "false"
   );
 
-  if (client.publish(mqtt_topic, mensaje)) {
-    Serial.print("Enviado: ");
+  if (longitud <= 0 || longitud >= sizeof(mensaje)) {
+    Serial.println("Error al generar JSON");
+    return;
+  }
+
+  Serial.println("----------------------");
+
+  Serial.print("Peso real: ");
+  Serial.print(peso, 2);
+  Serial.println(" g");
+
+  Serial.print("Agua estimada: ");
+  Serial.print(agua, 2);
+  Serial.println(" ml");
+
+  Serial.print("Consumo acumulado: ");
+  Serial.print(consumidoHoy, 2);
+  Serial.println(" ml");
+
+  if (mqtt.publish(topico, mensaje)) {
+    Serial.println("Medicion enviada por MQTT");
     Serial.println(mensaje);
+
+    ultimaPublicacion = millis();
+    primeraPublicacion = false;
   } else {
-    Serial.println("Error al publicar");
+    Serial.println("No se pudo publicar por MQTT");
   }
 }
 
@@ -127,71 +201,53 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
-  randomSeed(esp_random());
+  Serial.println("Tomemos Agua - Sistema fisico");
 
-  conectarWiFi();
+  balanza.begin(DOUT, SCK);
+  balanza.set_scale(FACTOR_CALIBRACION);
 
-  client.setServer(mqtt_server, mqtt_port);
-
-  conectarMQTT();
-
-  configTime(
-    -7 * 3600,
-    0,
-    "pool.ntp.org",
-    "time.google.com"
-  );
-
-  Serial.println("Tomemos Agua 2.0 iniciado");
-}
-
-void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    conectarWiFi();
-  }
-
-  if (!client.connected()) {
-    conectarMQTT();
-  }
-
-  client.loop();
-
-  struct tm tiempo;
-
-  if (!getLocalTime(&tiempo, 1000)) {
-    delay(1000);
+  if (!balanza.wait_ready_timeout(5000)) {
+    Serial.println("HX711 no detectado");
     return;
   }
 
-  int dia = tiempo.tm_yday;
-  int hora = tiempo.tm_hour;
-  int minuto = tiempo.tm_min;
+  Serial.println("Deja la balanza sin peso");
+  delay(5000);
 
-  if (dia_actual != dia) {
-    dia_actual = dia;
+  balanza.tare(20);
 
-    agua_ml = capacidad_ml;
-    consumido_diario_ml = 0;
+  Serial.println("Balanza en cero");
 
-    intervalos_sin_beber = 0;
-    ultimo_intervalo = -1;
+  WiFi.mode(WIFI_STA);
 
-    Serial.println("Nuevo dia de monitoreo");
-  }
+  mqtt.setServer(broker, puertoMQTT);
+  mqtt.setBufferSize(512);
 
-  if (hora >= 8 && hora <= 22) {
-    int intervalo_actual = hora * 2 + minuto / 30;
+  conectarWiFi();
+}
 
-    if (intervalo_actual != ultimo_intervalo) {
-      ultimo_intervalo = intervalo_actual;
+void loop() {
+  conectarWiFi();
 
-      if (hora != 8 || minuto >= 30) {
-        simularConsumo();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!horaConfigurada) {
+      configTime(-7 * 3600, 0,
+                 "pool.ntp.org",
+                 "time.google.com");
+      horaConfigurada = true;
+    }
+
+    conectarMQTT();
+
+    if (mqtt.connected()) {
+      mqtt.loop();
+
+      if (primeraPublicacion ||
+          millis() - ultimaPublicacion >= INTERVALO) {
+        publicarMedicion();
       }
-
-      enviarMedicion();
     }
   }
 
-  delay(1000);
+  delay(100);
 }
